@@ -2,7 +2,6 @@ using Microsoft.Win32;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
 
 namespace InstalledApps;
 
@@ -17,6 +16,9 @@ public partial class MainForm : Form
 
     /// <summary>TextBox used for searching/filtering the list.</summary>
     private TextBox searchBox;
+
+    private TextBox machineBox;
+    private Button fetchButton;
 
     /// <summary>Status label that shows counts.</summary>
     private ToolStripStatusLabel countLabel;
@@ -48,6 +50,9 @@ public partial class MainForm : Form
     /// <summary>When true, sort by recorded open counts.</summary>
     private bool sortByCount = false;
 
+    // Current target machine: empty -> local
+    private string targetMachine = string.Empty;
+
     #endregion
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -75,8 +80,8 @@ public partial class MainForm : Form
     {
         Text = "Installed Apps";
         StartPosition = FormStartPosition.CenterScreen;
-        Size = new Size(920, 600);
-        MinimumSize = new Size(700, 420);
+        Size = new Size(980, 640);
+        MinimumSize = new Size(740, 420);
         Font = new Font("Microsoft YaHei UI", 9f);
         BackColor = Color.White;
 
@@ -88,7 +93,19 @@ public partial class MainForm : Form
         };
         iconList.Images.Add(SystemIcons.Application);
 
+        // Search box at top
         searchBox = new TextBox { Dock = DockStyle.Top, Height = 30 };
+
+        // Machine selector and fetch button
+        var topPanel = new Panel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(6) };
+        machineBox = new TextBox { Width = 200, Anchor = AnchorStyles.Left | AnchorStyles.Top };
+        machineBox.PlaceholderText = ""; // keep blank for compatibility; cue added below
+        fetchButton = new Button { Text = "Fetch", AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top };
+        fetchButton.Click += (_, _) => { targetMachine = machineBox.Text.Trim(); _ = LoadFromMachineAsync(targetMachine); };
+        // layout
+        topPanel.Controls.Add(machineBox);
+        topPanel.Controls.Add(fetchButton);
+        fetchButton.Location = new Point(machineBox.Right + 8, 4);
 
         listView = new ListView
         {
@@ -131,12 +148,18 @@ public partial class MainForm : Form
         status.Items.Add(countLabel);
 
         Controls.Add(listView);
+        Controls.Add(topPanel);
         Controls.Add(searchBox);
         Controls.Add(status);
 
         Shown += (_, _) =>
         {
-            try { SendMessage(searchBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "Search apps (name or publisher)"); } catch { }
+            try
+            {
+                SendMessage(searchBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "Search apps (name or publisher)");
+                SendMessage(machineBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "Remote machine (blank = local)");
+            }
+            catch { }
         };
 
         searchBox.TextChanged += (_, _) => { RefreshView(); UpdateCount(); };
@@ -245,22 +268,52 @@ public partial class MainForm : Form
     }
 
     /// <summary>
-    /// Top-level async loader. Loads Win32 and UWP apps on background threads and updates UI when ready.
+    /// Public entry point to load from a specific machine (empty = local).
+    /// Clears current view and loads entries from the target machine.
+    /// Limitations:
+    /// - Win32 enumeration uses remote registry (LocalMachine hive) and requires appropriate permissions and Remote Registry service.
+    /// - HKCU entries are not enumerated from remote machine due to per-user context.
+    /// - UWP enumeration uses PowerShell remoting when targeting a remote host; PSRemoting must be enabled and reachable.
     /// </summary>
-    private async Task LoadAppsAsync()
+    private async Task LoadFromMachineAsync(string machine)
     {
-        // Run the Win32 enumeration on a background thread
-        var win32Task = Task.Run(() => LoadWin32AppsInternal());
+        // normalize name: empty or '.', use local
+        if (string.IsNullOrEmpty(machine) || machine == ".") machine = string.Empty;
+        targetMachine = machine;
 
-        // Run UWP enumeration async as well
-        var uwpTask = Task.Run(() => LoadUwpAppsInternal());
+        // clear current lists and UI quickly
+        allApps.Clear();
+        allItems.Clear();
+        iconCache.Clear();
+        iconList.Images.Clear();
+        iconList.Images.Add(SystemIcons.Application);
+        listView.BeginUpdate();
+        listView.Items.Clear();
+        listView.EndUpdate();
+
+        await LoadAppsAsync(machine).ConfigureAwait(false);
+        BeginInvoke((MethodInvoker)(() =>
+        {
+            SortItems();
+            RefreshView();
+            UpdateCount();
+        }));
+    }
+
+    /// <summary>
+    /// Loads Win32 and UWP apps for the specified machine (empty = local).
+    /// Performs enumeration on background threads and then merges results on UI thread.
+    /// </summary>
+    private async Task LoadAppsAsync(string machine = "")
+    {
+        var win32Task = Task.Run(() => LoadWin32AppsInternal(machine));
+        var uwpTask = Task.Run(() => LoadUwpAppsInternal(machine));
 
         await Task.WhenAll(win32Task, uwpTask).ConfigureAwait(false);
 
-        // Merge results and update UI on UI thread
+        var newApps = win32Task.Result.Concat(uwpTask.Result).ToList();
         BeginInvoke((MethodInvoker)delegate
         {
-            var newApps = win32Task.Result.Concat(uwpTask.Result).ToList();
             var existingNames = new HashSet<string>(allApps.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
             foreach (var app in newApps)
             {
@@ -271,16 +324,14 @@ public partial class MainForm : Form
                     allItems.Add(item);
                 }
             }
-            SortItems();
-            RefreshView();
-            UpdateCount();
         });
     }
 
     /// <summary>
-    /// Enumerate Win32 apps and return AppInfo list (no UI work).
+    /// Enumerates Win32 apps using registry. If machine is provided, attempts to open remote LocalMachine hive.
+    /// Only LocalMachine hive is supported remotely. HKCU is enumerated only for local machine.
     /// </summary>
-    private List<AppInfo> LoadWin32AppsInternal()
+    private List<AppInfo> LoadWin32AppsInternal(string machine)
     {
         var result = new List<AppInfo>();
         string[] subpaths =
@@ -288,10 +339,36 @@ public partial class MainForm : Form
             @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
             @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
         };
-        RegistryKey[] roots = { Registry.LocalMachine, Registry.CurrentUser };
+
+        // If remote machine specified, attempt to open remote base key for LocalMachine
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var root in roots)
+        RegistryKey[] rootsLocal = { Registry.LocalMachine, Registry.CurrentUser };
+        RegistryKey[] rootsRemote;
+
+        if (string.IsNullOrEmpty(machine))
+        {
+            rootsRemote = rootsLocal;
+        }
+        else
+        {
+            // Remote enumeration: only LocalMachine supported via OpenRemoteBaseKey
+            RegistryKey? remoteLocal = null;
+            try { remoteLocal = RegistryKey.OpenRemoteBaseKey(RegistryHive.LocalMachine, machine); }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+                // Notify user on UI thread that remote registry couldn't be opened
+                BeginInvoke((MethodInvoker)(() =>
+                {
+                    MessageBox.Show(this, $"Unable to open remote registry on '{machine}'.\nReason: {ex.Message}\nEnsure Remote Registry service is running and you have permission.",
+                                    "Remote registry error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }));
+            }
+            rootsRemote = remoteLocal != null ? new[] { remoteLocal } : Array.Empty<RegistryKey>();
+        }
+
+        foreach (var root in rootsRemote)
         {
             foreach (var sp in subpaths)
             {
@@ -367,22 +444,93 @@ public partial class MainForm : Form
             }
         }
 
+        // If local machine requested (or remote LocalMachine was not available), also enumerate current user's HKCU when appropriate.
+        if (string.IsNullOrEmpty(machine))
+        {
+            foreach (var sp in subpaths)
+            {
+                RegistryKey? key = null;
+                try { key = Registry.CurrentUser.OpenSubKey(sp); } catch { }
+                if (key == null) continue;
+                using (key)
+                {
+                    string[]? names = null;
+                    try { names = key.GetSubKeyNames(); } catch { }
+                    if (names == null) continue;
+                    foreach (var name in names)
+                    {
+                        RegistryKey? sub = null;
+                        try { sub = key.OpenSubKey(name); } catch { }
+                        if (sub == null) continue;
+                        using (sub)
+                        {
+                            string? displayName = sub.GetValue("DisplayName") as string;
+                            if (string.IsNullOrWhiteSpace(displayName)) continue;
+
+                            var info = new AppInfo
+                            {
+                                Name = displayName.Trim(),
+                                Version = (sub.GetValue("DisplayVersion") as string) ?? "",
+                                Publisher = (sub.GetValue("Publisher") as string) ?? "",
+                                Location = (sub.GetValue("InstallLocation") as string) ?? "",
+                                Type = "Desktop App",
+                                IconPath = StripIconIndex(sub.GetValue("DisplayIcon") as string ?? string.Empty),
+                                LaunchPath = string.Empty
+                            };
+
+                            string dedupeKey = (info.Name + "|" + info.Publisher).ToLowerInvariant();
+                            if (!seen.Add(dedupeKey)) continue;
+
+                            result.Add(info);
+                        }
+                    }
+                }
+            }
+        }
+
         return result;
     }
 
     /// <summary>
-    /// Enumerate UWP apps via PowerShell and return AppInfo list (no UI work).
+    /// Enumerates UWP apps. If machine parameter is provided, uses PowerShell remoting (Invoke-Command).
+    /// PSRemoting must be enabled on the remote host and current user must have permission.
     /// </summary>
-    private List<AppInfo> LoadUwpAppsInternal()
+    private List<AppInfo> LoadUwpAppsInternal(string machine)
     {
         var result = new List<AppInfo>();
 
         try
         {
+            // Build the local PowerShell snippet (ensure all braces are closed)
+            string localCmd =
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+                    "$sa = Get-StartApps | Where-Object { $_.AppID -like '*!*' }; " +
+                    "$pkgs = Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage }; " +
+                    "$details = @{}; foreach($p in $pkgs){$details[$p.Name]=@{Ver=$p.Version;Pub=$p.Publisher;Loc=$p.InstallLocation}}; " +
+                "foreach($app in $sa) { $d = $details[$app.Name]; $v = ''; $pub = ''; $loc = ''; if($d){ $v = $d.Ver; $pub = $d.Pub; $loc = $d.Loc } ; " +
+                "'{0}||{1}||{2}||{3}||{4}' -f $app.Name,$v,$pub,$loc,$app.AppID }"; // <-- closing brace added here
+
+            string commandToRun;
+            if (string.IsNullOrEmpty(machine))
+            {
+                // Run the local snippet directly
+                commandToRun = localCmd;
+            }
+            else
+            {
+                // Use Invoke-Command remotely. Escape single quotes in hostname just in case.
+                var safeMachine = machine.Replace("'", "''");
+                commandToRun = $"Invoke-Command -ComputerName '{safeMachine}' -ScriptBlock {{ {localCmd} }} -ErrorAction SilentlyContinue";
+            }
+
+            // Use EncodedCommand to avoid quoting/escaping issues
+            byte[] bytes = Encoding.Unicode.GetBytes(commandToRun);
+            string base64 = Convert.ToBase64String(bytes);
+
             var psi = new ProcessStartInfo
             {
                 FileName = "powershell.exe",
-                Arguments = "-NoProfile -NonInteractive -Command \"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $sa = Get-StartApps | Where-Object { $_.AppID -like '*!*' }; $pkgs = Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage }; $details = @{}; foreach($p in $pkgs){$details[$p.Name]=@{Ver=$p.Version;Pub=$p.Publisher;Loc=$p.InstallLocation}}; foreach($app in $sa){$d=$details[$app.Name];$v='';$pub='';$loc='';if($d){$v=$d.Ver;$pub=$d.Pub;$loc=$d.Loc};'{0}||{1}||{2}||{3}||{4}' -f $app.Name,$v,$pub,$loc,$app.AppID}\"",
+                Arguments = $"-NoProfile -NonInteractive -EncodedCommand {base64}",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -392,13 +540,26 @@ public partial class MainForm : Form
 
             using var p = Process.Start(psi);
             if (p == null) return result;
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit();
 
-                foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            string output = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit();
+
+            if (!string.IsNullOrWhiteSpace(stderr))
+            {
+                Debug.WriteLine(stderr);
+                BeginInvoke((MethodInvoker)(() =>
                 {
-                    var parts = line.Split(new[] { "||" }, StringSplitOptions.None);
-                    if (parts.Length < 5 || string.IsNullOrWhiteSpace(parts[0])) continue;
+                    MessageBox.Show(this,
+                        $"PowerShell reported errors while querying UWP apps on '{(string.IsNullOrEmpty(machine) ? "local machine" : machine)}':\n\n{stderr}",
+                                        "PowerShell error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }));
+            }
+
+            foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var parts = line.Split(new[] { "||" }, StringSplitOptions.None);
+                if (parts.Length < 5 || string.IsNullOrWhiteSpace(parts[0])) continue;
                 var info = new AppInfo
                 {
                     Name = parts[0].Trim(),
@@ -409,12 +570,12 @@ public partial class MainForm : Form
                     AppId = parts[4].Trim()
                 };
                 var aumid = info.AppId;
-                    int bang = aumid.IndexOf('!');
-                    if (bang > 0)
-                    {
-                        info.Family = aumid.Substring(0, bang);
-                        info.AppId = aumid.Substring(bang + 1);
-                    }
+                int bang = aumid.IndexOf('!');
+                if (bang > 0)
+                {
+                    info.Family = aumid.Substring(0, bang);
+                    info.AppId = aumid.Substring(bang + 1);
+                }
                 result.Add(info);
             }
         }
@@ -455,37 +616,30 @@ public partial class MainForm : Form
 
         // Asynchronously load icon if we have a path and it's not cached
         if (!string.IsNullOrEmpty(info.IconPath))
-    {
+        {
             string path = info.IconPath;
-            if (iconCache.ContainsKey(path))
+            if (iconCache.TryGetValue(path, out int index))
             {
-                item.ImageIndex = iconCache[path];
+                item.ImageIndex = index;
             }
             else
-        {
-                // Extract icon off the UI thread, then add it on UI thread
+            {
+                // extract icon off the UI thread
                 _ = Task.Run(() =>
                 {
-                    Icon? extracted = null;
-                    try { extracted = Icon.ExtractAssociatedIcon(path); } catch { }
-                    return extracted;
+                    try { return Icon.ExtractAssociatedIcon(path); } catch { return null; }
                 }).ContinueWith(t =>
             {
-                    var icon = t.Result;
-                    if (icon == null) return;
-                    // If another thread already added, reuse existing index
-                    if (iconCache.TryGetValue(path, out int existingIndex))
-                {
-                        item.ImageIndex = existingIndex;
-                        return;
-                    }
-                    int index = iconList.Images.Count;
-                    iconList.Images.Add(icon);
-                    iconCache[path] = index;
-                    item.ImageIndex = index;
-                }, TaskScheduler.FromCurrentSynchronizationContext());
-                }
+                var icon = t.Result;
+                if (icon == null) return;
+                if (iconCache.TryGetValue(path, out int existing)) { item.ImageIndex = existing; return; }
+                int idx = iconList.Images.Count;
+                iconList.Images.Add(icon);
+                iconCache[path] = idx;
+                item.ImageIndex = idx;
+            }, TaskScheduler.FromCurrentSynchronizationContext());
             }
+        }
 
         return item;
     }
@@ -533,15 +687,14 @@ public partial class MainForm : Form
         }
         else
         {
-            var lowered = filter;
-        foreach (var item in allItems)
-        {
-                if (item.Text.IndexOf(lowered, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    (item.SubItems.Count > 2 && item.SubItems[2].Text.IndexOf(lowered, StringComparison.OrdinalIgnoreCase) >= 0))
+            foreach (var item in allItems)
             {
-                listView.Items.Add(item);
+                if (item.Text.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (item.SubItems.Count > 2 && item.SubItems[2].Text.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    listView.Items.Add(item);
+                }
             }
-        }
         }
         listView.EndUpdate();
     }
@@ -626,6 +779,92 @@ public partial class MainForm : Form
         }
         catch (Exception ex) { Debug.WriteLine(ex); }
     }
+
+    // Add this helper inside MainForm (or replace the remote-open catch to call it)
+    //    private List<AppInfo> LoadWin32AppsRemoteViaPowerShell(string machine)
+    //    {
+    //        var result = new List<AppInfo>();
+    //        try
+    //        {
+    //            // PowerShell script executed on remote that enumerates uninstall registry keys and prints tab-delimited or '||' delimited lines
+    //            string psScript = @"
+    //$keys = @(
+    // 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+    // 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    //)
+    //foreach ($k in $keys) {
+    //  try {
+    //    Get-ChildItem -Path $k -ErrorAction SilentlyContinue | ForEach-Object {
+    //      try {
+    //        $p = Get-ItemProperty -Path $_.PsPath -ErrorAction SilentlyContinue
+    //        if ($p.DisplayName) {
+    //          $name = ($p.DisplayName -replace '[\r\n]','').ToString()
+    //          $ver  = ($p.DisplayVersion -replace '[\r\n]','') -as [string]
+    //          $pub  = ($p.Publisher -replace '[\r\n]','') -as [string]
+    //          $loc  = ($p.InstallLocation -replace '[\r\n]','') -as [string]
+    //          $icon = ($p.DisplayIcon -replace '[\r\n]','') -as [string]
+    //          '{0}||{1}||{2}||{3}||{4}' -f $name,$ver,$pub,$loc,$icon
+    //        }
+    //      } catch {}
+    //    }
+    //  } catch {}
+    //}
+    //";
+    //            // Use EncodedCommand to avoid quoting problems
+    //            var bytes = Encoding.Unicode.GetBytes($"Invoke-Command -ComputerName '{machine}' -ScriptBlock {{ {psScript} }} -ErrorAction Stop");
+    //            string encoded = Convert.ToBase64String(bytes);
+
+    //            var psi = new ProcessStartInfo
+    //            {
+    //                FileName = "powershell.exe",
+    //                Arguments = $"-NoProfile -NonInteractive -EncodedCommand {encoded}",
+    //                UseShellExecute = false,
+    //                CreateNoWindow = true,
+    //                RedirectStandardOutput = true,
+    //                RedirectStandardError = true,
+    //                StandardOutputEncoding = Encoding.UTF8
+    //            };
+
+    //            using var p = Process.Start(psi);
+    //            if (p == null) return result;
+    //            string output = p.StandardOutput.ReadToEnd();
+    //            string err = p.StandardError.ReadToEnd();
+    //            p.WaitForExit();
+
+    //            if (!string.IsNullOrWhiteSpace(err))
+    //            {
+    //                Debug.WriteLine(err);
+    //                BeginInvoke((MethodInvoker)(() =>
+    //                {
+    //                    MessageBox.Show(this, $"PowerShell returned error while querying remote registry on '{machine}':\n\n{err}",
+    //                                    "Remote PowerShell error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    //                }));
+    //                return result;
+    //            }
+
+    //            foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+    //            {
+    //                var parts = line.Split(new[] { "||" }, StringSplitOptions.None);
+    //                if (parts.Length < 1) continue;
+    //                var info = new AppInfo
+    //                {
+    //                    Name = parts[0].Trim(),
+    //                    Version = parts.Length > 1 ? parts[1].Trim() : "",
+    //                    Publisher = parts.Length > 2 ? parts[2].Trim() : "",
+    //                    Location = parts.Length > 3 ? parts[3].Trim() : "",
+    //                    IconPath = parts.Length > 4 ? parts[4].Trim() : "",
+    //                    Type = "Desktop App"
+    //                };
+    //                result.Add(info);
+    //            }
+    //        }
+    //        catch (Exception ex)
+    //        {
+    //            Debug.WriteLine(ex);
+    //        }
+    //        return result;
+    //    }
+
 }
 
 public class Program
