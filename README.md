@@ -62,8 +62,7 @@ Launch counts are stored in:
 
 - `InstalledApps.slnx` - Solution file
 - `InstalledApps/InstalledApps.csproj` - .NET 10 Windows Forms project
-- `InstalledApps/Program.cs` - Application entry point
-- `InstalledApps/MainForm.cs` - Application discovery and main UI logic
+- `InstalledApps/MainForm.cs` - Application entry point, discovery, and main UI logic
 - `InstalledApps/AppInfo.cs` - Application details model
 
 ## License
